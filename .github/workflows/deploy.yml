@@ -4,7 +4,9 @@
 #     deploy:
 #       uses: Maggich/cicd-kit/.github/workflows/deploy.yml@v1
 #       secrets: inherit
-# Секреты проекта: SSH_KEY, SSH_HOST, GHCR_TOKEN (+ необязательно SSH_USER, SSH_PORT)
+# target: ssh (по умолчанию) — секреты SSH_KEY, SSH_HOST, GHCR_TOKEN (+ SSH_USER, SSH_PORT)
+# target: coolify — секрет COOLIFY_TOKEN; inputs coolify-url, coolify-app, health-url, deploy-runs-on
+#   (Coolify в закрытой сети -> deploy-runs-on: self-hosted, runner запущен рядом с Coolify)
 name: deploy (reusable)
 
 on:
@@ -13,6 +15,24 @@ on:
       environment:
         type: string
         default: production
+      target:
+        description: "ssh | coolify"
+        type: string
+        default: ssh
+      deploy-runs-on:
+        description: "runner для шага deploy (ubuntu-latest или self-hosted)"
+        type: string
+        default: ubuntu-latest
+      coolify-url:
+        type: string
+        default: ""
+      coolify-app:
+        description: "UUID приложения в Coolify"
+        type: string
+        default: ""
+      health-url:
+        type: string
+        default: ""
       kit-repo:
         type: string
         default: Maggich/cicd-kit
@@ -87,6 +107,7 @@ jobs:
         run: docker push "$IMAGE:$TAG"
 
   deploy:
+    if: inputs.target == 'ssh'
     needs: [detect, build-and-push]
     runs-on: ubuntu-latest
     environment: ${{ inputs.environment }}
@@ -134,3 +155,25 @@ jobs:
 
       - name: ssh deploy@server ./deploy.sh <sha>
         run: ssh target "cd $APP_DIR && IMAGE_PREFIX=$PREFIX ./deploy.sh $TAG"
+
+  deploy-coolify:
+    if: inputs.target == 'coolify'
+    needs: [detect, build-and-push]
+    runs-on: ${{ inputs.deploy-runs-on }}
+    environment: ${{ inputs.environment }}
+    concurrency:
+      group: ${{ inputs.environment }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.kit-repo }}
+          ref: ${{ inputs.kit-ref }}
+          path: .cicd-kit
+      - name: coolify deploy <sha> (с откатом)
+        env:
+          COOLIFY_URL: ${{ inputs.coolify-url }}
+          COOLIFY_APP: ${{ inputs.coolify-app }}
+          COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
+          HEALTH_URL: ${{ inputs.health-url }}
+        run: bash .cicd-kit/scripts/deploy-coolify.sh "${{ needs.detect.outputs.tag }}"

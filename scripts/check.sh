@@ -18,6 +18,7 @@ fi
 is_py()   { [ -f "$1/pyproject.toml" ] || [ -f "$1/requirements.txt" ]; }
 is_node() { [ -f "$1/package.json" ]; }
 has_dep() { node -e "const p=require('./package.json');const d={...p.dependencies,...p.devDependencies};process.exit(d['$1']?0:1)" 2>/dev/null; }
+has_eslint_cfg() { ls .eslintrc* eslint.config.* >/dev/null 2>&1 || node -e "process.exit(require('./package.json').eslintConfig?0:1)" 2>/dev/null; }
 has_script() { node -e "const p=require('./package.json');process.exit((p.scripts||{})['$1']?0:1)" 2>/dev/null; }
 
 py_install() {
@@ -58,10 +59,15 @@ node_stage() {
   node_install
   case "$STAGE" in
     lint)
-      if has_script lint; then npm run lint
-      elif has_dep eslint; then npx eslint .
-      else echo "  (eslint не настроен — пропуск)"; fi
-      if has_dep prettier; then npx prettier --check .; fi ;;
+      if has_script lint; then npm run lint   # свой скрипт lint — только он
+      else
+        if has_dep eslint || has_eslint_cfg; then
+          if [ -d src ]; then npx eslint src; else npx eslint .; fi
+        else echo "  (eslint не настроен — пропуск)"; fi
+        if has_dep prettier; then
+          if [ -d src ]; then npx prettier --check src; else npx prettier --check .; fi
+        fi
+      fi ;;
     typecheck)
       if has_script typecheck; then npm run typecheck
       elif [ -f tsconfig.json ]; then npx tsc --noEmit
