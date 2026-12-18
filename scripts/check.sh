@@ -34,7 +34,11 @@ py_install() {
 }
 
 node_install() {
-  if [ -f package-lock.json ]; then npm ci --no-audit --no-fund
+  if [ -f package-lock.json ]; then
+    npm ci --no-audit --no-fund || {
+      echo "::warning::$(pwd): package-lock.json не совпадает с package.json — npm install (обновите lock-файл)"
+      npm install --no-audit --no-fund
+    }
   else npm install --no-audit --no-fund; fi
 }
 
