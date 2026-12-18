@@ -1,0 +1,136 @@
+# Переиспользуемый CD: сборка образов → trivy → push в GHCR → деплой на сервер по SSH.
+# Вызывается из проекта (нужны permissions packages: write и secrets: inherit):
+#   jobs:
+#     deploy:
+#       uses: Maggich/cicd-kit/.github/workflows/deploy.yml@v1
+#       secrets: inherit
+# Секреты проекта: SSH_KEY, SSH_HOST, GHCR_TOKEN (+ необязательно SSH_USER, SSH_PORT)
+name: deploy (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        type: string
+        default: production
+      kit-repo:
+        type: string
+        default: Maggich/cicd-kit
+      kit-ref:
+        type: string
+        default: v1
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    outputs:
+      services: ${{ steps.d.outputs.services }}
+      tag: ${{ steps.d.outputs.tag }}
+      prefix: ${{ steps.d.outputs.prefix }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: d
+        run: |
+          s='[]'
+          for f in */Dockerfile; do
+            [ -f "$f" ] || continue
+            dir=$(dirname "$f")
+            s=$(echo "$s" | jq -c --arg d "$dir" '. + [{dir:$d,name:$d}]')
+          done
+          if [ -f Dockerfile ]; then
+            s=$(echo "$s" | jq -c '. + [{dir:".",name:"app"}]')
+          fi
+          if [ "$s" = "[]" ]; then echo "::error::Нет ни одного Dockerfile"; exit 1; fi
+          echo "services=$s" >> "$GITHUB_OUTPUT"
+          echo "tag=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          echo "prefix=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+          echo "Сервисы: $s"
+
+  build-and-push:
+    needs: detect
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        svc: ${{ fromJson(needs.detect.outputs.services) }}
+    env:
+      IMAGE: ${{ needs.detect.outputs.prefix }}-${{ matrix.svc.name }}
+      TAG: ${{ needs.detect.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: docker buildx build
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.svc.dir }}
+          load: true
+          tags: ${{ env.IMAGE }}:${{ env.TAG }}
+          cache-from: type=gha,scope=${{ matrix.svc.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.svc.name }}
+
+      - name: trivy image (CRITICAL -> fail)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.IMAGE }}:${{ env.TAG }}
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+          format: table
+
+      - name: docker push :<sha>
+        run: docker push "$IMAGE:$TAG"
+
+  deploy:
+    needs: [detect, build-and-push]
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    concurrency:
+      group: ${{ inputs.environment }}
+      cancel-in-progress: false
+    env:
+      TAG: ${{ needs.detect.outputs.tag }}
+      PREFIX: ${{ needs.detect.outputs.prefix }}
+      SSH_HOST: ${{ secrets.SSH_HOST }}
+      SSH_USER: ${{ secrets.SSH_USER || 'deploy' }}
+      SSH_PORT: ${{ secrets.SSH_PORT || '22' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.kit-repo }}
+          ref: ${{ inputs.kit-ref }}
+          path: .cicd-kit
+
+      - name: ssh key
+        env:
+          SSH_KEY: ${{ secrets.SSH_KEY }}
+        run: |
+          if [ -z "$SSH_HOST" ] || [ -z "$SSH_KEY" ]; then echo "::error::Не заданы секреты SSH_HOST / SSH_KEY"; exit 1; fi
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          ssh-keyscan -p "$SSH_PORT" -H "$SSH_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+          printf 'Host target\n  HostName %s\n  User %s\n  Port %s\n  IdentityFile ~/.ssh/id_deploy\n' \
+            "$SSH_HOST" "$SSH_USER" "$SSH_PORT" > ~/.ssh/config
+
+      - name: upload compose + deploy.sh
+        run: |
+          APP_DIR="/opt/${GITHUB_REPOSITORY#*/}"
+          echo "APP_DIR=$APP_DIR" >> "$GITHUB_ENV"
+          ssh target "mkdir -p $APP_DIR/backups"
+          scp docker-compose.prod.yml .cicd-kit/scripts/deploy.sh "target:$APP_DIR/"
+          ssh target "chmod +x $APP_DIR/deploy.sh"
+
+      - name: ghcr login on server
+        env:
+          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
+        run: printf '%s' "$GHCR_TOKEN" | ssh target "docker login ghcr.io -u ${{ github.repository_owner }} --password-stdin"
+
+      - name: ssh deploy@server ./deploy.sh <sha>
+        run: ssh target "cd $APP_DIR && IMAGE_PREFIX=$PREFIX ./deploy.sh $TAG"

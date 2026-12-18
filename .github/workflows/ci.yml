@@ -1,0 +1,68 @@
+# Переиспользуемый CI. Вызывается из проекта:
+#   jobs:
+#     ci:
+#       uses: Maggich/cicd-kit/.github/workflows/ci.yml@v1
+name: ci (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      coverage-min:
+        type: string
+        default: "60"
+      python-version:
+        type: string
+        default: "3.12"
+      node-version:
+        type: string
+        default: "20"
+      kit-repo:
+        type: string
+        default: Maggich/cicd-kit
+      kit-ref:
+        type: string
+        default: v1
+
+jobs:
+  checks:
+    name: ${{ matrix.stage.job }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        stage:
+          - { job: lint, arg: lint }
+          - { job: typecheck, arg: typecheck }
+          - { job: unit-tests, arg: unit }
+          - { job: integration-tests, arg: integration }
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      COVERAGE_MIN: ${{ inputs.coverage-min }}
+      DATABASE_URL: postgresql://test:test@localhost:5432/test
+      POSTGRES_HOST: localhost
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: test
+      POSTGRES_PASSWORD: test
+      POSTGRES_DB: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.kit-repo }}
+          ref: ${{ inputs.kit-ref }}
+          path: .cicd-kit
+      - uses: actions/setup-python@v5
+        with: { python-version: "${{ inputs.python-version }}" }
+      - uses: actions/setup-node@v4
+        with: { node-version: "${{ inputs.node-version }}" }
+      - run: bash .cicd-kit/scripts/check.sh ${{ matrix.stage.arg }}
